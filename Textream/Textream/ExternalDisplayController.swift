@@ -275,6 +275,12 @@ struct ExternalDisplayView: View {
             )
             .id(content.currentPageIndex)
             .padding(.horizontal, hPad)
+            .overlay {
+                if speechRecognizer.isMicMuted {
+                    MicMutedBadge(fontSize: 36)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: speechRecognizer.isMicMuted)
 
                 Spacer().frame(height: 20)
 
@@ -301,15 +307,17 @@ struct ExternalDisplayView: View {
 
                     if listeningMode != .classic {
                         Button {
-                            if speechRecognizer.isListening {
+                            if speechRecognizer.isMicMuted {
+                                speechRecognizer.unmuteMic()
+                            } else if speechRecognizer.isListening {
                                 speechRecognizer.stop()
                             } else {
                                 speechRecognizer.resume()
                             }
                         } label: {
-                            Image(systemName: speechRecognizer.isListening ? "mic.fill" : "mic.slash.fill")
+                            Image(systemName: speechRecognizer.isListening && !speechRecognizer.isMicMuted ? "mic.fill" : "mic.slash.fill")
                                 .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(speechRecognizer.isListening ? .yellow.opacity(0.8) : .white.opacity(0.4))
+                                .foregroundStyle(speechRecognizer.isMicMuted ? Color.red : speechRecognizer.isListening ? .yellow.opacity(0.8) : .white.opacity(0.4))
                                 .frame(width: 40, height: 40)
                                 .background(.white.opacity(0.15))
                                 .clipShape(Circle())

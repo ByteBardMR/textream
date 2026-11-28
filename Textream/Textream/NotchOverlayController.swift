@@ -595,6 +595,29 @@ struct StopButtonView: View {
     }
 }
 
+// MARK: - Mic Muted Badge (AirPods soft mute)
+
+/// Large "MIC OFF" badge shown over the script while the mic is soft-muted.
+/// Hit testing is disabled so word taps and scrolling keep working.
+struct MicMutedBadge: View {
+    var fontSize: CGFloat = 16
+
+    var body: some View {
+        HStack(spacing: fontSize * 0.5) {
+            Image(systemName: "mic.slash.fill")
+            Text("MIC OFF")
+        }
+        .font(.system(size: fontSize, weight: .heavy))
+        .foregroundStyle(.white)
+        .padding(.horizontal, fontSize * 1.1)
+        .padding(.vertical, fontSize * 0.55)
+        .background(Capsule().fill(.red.opacity(0.9)))
+        .shadow(color: .black.opacity(0.5), radius: 8)
+        .allowsHitTesting(false)
+        .transition(.scale(scale: 0.8).combined(with: .opacity))
+    }
+}
+
 // MARK: - Notch Blur View (for transparency mode)
 
 struct NotchBlurView: NSViewRepresentable {
@@ -952,6 +975,12 @@ struct NotchOverlayView: View {
             .id(content.currentPageIndex)
             .padding(.horizontal, 12)
             .padding(.top, 6)
+            .overlay {
+                if speechRecognizer.isMicMuted {
+                    MicMutedBadge(fontSize: 15)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: speechRecognizer.isMicMuted)
             .mask {
                 VStack(spacing: 0) {
                     Color.white
@@ -1050,7 +1079,9 @@ struct NotchOverlayView: View {
                     .buttonStyle(.plain)
                 } else {
                     Button {
-                        if speechRecognizer.isListening || speechRecognizer.isStarting {
+                        if speechRecognizer.isMicMuted {
+                            speechRecognizer.unmuteMic()
+                        } else if speechRecognizer.isListening || speechRecognizer.isStarting {
                             speechRecognizer.stop()
                         } else {
                             speechRecognizer.resume()
@@ -1062,11 +1093,11 @@ struct NotchOverlayView: View {
                                     .controlSize(.mini)
                                     .tint(.white.opacity(0.8))
                             } else {
-                                Image(systemName: speechRecognizer.isListening ? "mic.fill" : "mic.slash.fill")
+                                Image(systemName: speechRecognizer.isListening && !speechRecognizer.isMicMuted ? "mic.fill" : "mic.slash.fill")
                                     .font(.system(size: 10, weight: .bold))
                             }
                         }
-                        .foregroundStyle(speechRecognizer.isListening ? .yellow.opacity(0.8) : .white.opacity(0.6))
+                        .foregroundStyle(speechRecognizer.isMicMuted ? Color.red : speechRecognizer.isListening ? .yellow.opacity(0.8) : .white.opacity(0.6))
                         .frame(width: 24, height: 24)
                         .background(.white.opacity(0.15))
                         .clipShape(Circle())
@@ -1473,6 +1504,12 @@ struct FloatingOverlayView: View {
             .id(content.currentPageIndex)
             .padding(.horizontal, 16)
             .padding(.top, 12)
+            .overlay {
+                if speechRecognizer.isMicMuted {
+                    MicMutedBadge(fontSize: 18)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: speechRecognizer.isMicMuted)
 
             HStack(alignment: .center, spacing: 8) {
                 AudioWaveformProgressView(
@@ -1558,7 +1595,9 @@ struct FloatingOverlayView: View {
                         .buttonStyle(.plain)
                     } else {
                         Button {
-                            if speechRecognizer.isListening || speechRecognizer.isStarting {
+                            if speechRecognizer.isMicMuted {
+                                speechRecognizer.unmuteMic()
+                            } else if speechRecognizer.isListening || speechRecognizer.isStarting {
                                 speechRecognizer.stop()
                             } else {
                                 speechRecognizer.resume()
@@ -1570,11 +1609,11 @@ struct FloatingOverlayView: View {
                                         .controlSize(.mini)
                                         .tint(.white.opacity(0.8))
                                 } else {
-                                    Image(systemName: speechRecognizer.isListening ? "mic.fill" : "mic.slash.fill")
+                                    Image(systemName: speechRecognizer.isListening && !speechRecognizer.isMicMuted ? "mic.fill" : "mic.slash.fill")
                                         .font(.system(size: 10, weight: .bold))
                                 }
                             }
-                            .foregroundStyle(speechRecognizer.isListening ? .yellow.opacity(0.8) : .white.opacity(0.6))
+                            .foregroundStyle(speechRecognizer.isMicMuted ? Color.red : speechRecognizer.isListening ? .yellow.opacity(0.8) : .white.opacity(0.6))
                             .frame(width: 24, height: 24)
                             .background(.white.opacity(0.15))
                             .clipShape(Circle())

@@ -9,6 +9,7 @@ import AppKit
 import Foundation
 import Speech
 import AVFoundation
+import AVFAudio
 import CoreAudio
 
 private let waveformUpdatesPerSecond = 20.0
@@ -215,6 +216,9 @@ class SpeechRecognizer {
         shouldListen = true
         isListening = false
         isStarting = true
+        registerSystemInputMuteHandler()
+        setMicGate(closed: false)
+        syncSystemInputMute(false)
         requestMicrophoneAccessAndBegin(for: sessionGeneration)
     }
 
@@ -344,6 +348,7 @@ class SpeechRecognizer {
         isListening = false
         isStarting = false
         cleanupRecognition()
+        syncSystemInputMute(true)
     }
 
     func forceStop() {
@@ -357,6 +362,7 @@ class SpeechRecognizer {
         recentMatchPositions = []
         cleanupRecognition()
         releaseLocalModel()
+        setMicGate(closed: false)
     }
 
     func resume() {
@@ -372,7 +378,116 @@ class SpeechRecognizer {
         shouldListen = true
         isListening = false
         isStarting = true
+        // A soft mute survives pause/resume (e.g. page switches) — keep the
+        // system state in line with it.
+        syncSystemInputMute(isMicMuted)
         requestMicrophoneAccessAndBegin(for: sessionGeneration)
+    }
+
+    // MARK: - Soft mute + system input mute (AirPods stem press)
+
+    /// Soft mute: the audio engine keeps running (so the next AirPods press
+    /// still reaches Textream), but recognition is fed silence and transcripts
+    /// are ignored — someone talking nearby can't move the text.
+    /// Unlike stop(), the mic stays open; the session continues where it was.
+    var isMicMuted: Bool = false
+    /// Copy of isMicMuted read on the audio thread (guarded by micGateLock).
+    @ObservationIgnored private var micGateClosed = false
+    private let micGateLock = NSLock()
+    @ObservationIgnored private var systemInputMuteHandlerRegistered = false
+
+    /// Soft-mutes / unmutes the mic. Used by the AirPods gesture and by the
+    /// overlay mic button while soft-muted.
+    func setMicMuted(_ muted: Bool) {
+        guard isMicMuted != muted else { return }
+        setMicGate(closed: muted)
+        if muted {
+            voiceActivityDetector.reset()
+            audioLevels = Array(repeating: 0, count: audioLevels.count)
+        } else {
+            // Re-anchor so the first words after unmute are matched cleanly.
+            matchStartOffset = recognizedCharCount
+            recentMatchPositions = []
+        }
+        // While paused the system state is "muted" anyway (see stop()).
+        if isListening || isStarting {
+            syncSystemInputMute(muted)
+        }
+    }
+
+    private func setMicGate(closed: Bool) {
+        isMicMuted = closed
+        micGateLock.lock()
+        micGateClosed = closed
+        micGateLock.unlock()
+    }
+
+    /// Called from the audio tap thread.
+    private func isMicGateClosed() -> Bool {
+        micGateLock.lock()
+        defer { micGateLock.unlock() }
+        return micGateClosed
+    }
+
+    /// Zeroes the buffer in place, whatever its sample format.
+    private static func silence(_ buffer: AVAudioPCMBuffer) {
+        for audioBuffer in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+            if let data = audioBuffer.mData {
+                memset(data, 0, Int(audioBuffer.mDataByteSize))
+            }
+        }
+    }
+
+    /// Registers the app-wide input mute handler so pressing the AirPods stem
+    /// soft-mutes/unmutes Textream. Only one handler exists per app; it is
+    /// installed once.
+    private func registerSystemInputMuteHandler() {
+        guard !systemInputMuteHandlerRegistered else { return }
+        do {
+            // @Sendable: the system may call this off the main thread, so the
+            // closure must not inherit MainActor isolation; hop to main instead.
+            try AVAudioApplication.shared.setInputMuteStateChangeHandler { @Sendable [weak self] shouldMute in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemInputMuteChange(shouldMute)
+                }
+                return true
+            }
+            systemInputMuteHandlerRegistered = true
+        } catch {
+            NSLog("Textream: failed to register input mute handler: \(error)")
+        }
+    }
+
+    /// Gesture → soft mute. Unmute also resumes a session paused from the UI.
+    private func handleSystemInputMuteChange(_ shouldMute: Bool) {
+        if shouldMute {
+            if isListening || isStarting {
+                setMicMuted(true)
+            }
+        } else {
+            unmuteMic()
+        }
+    }
+
+    /// Lifts the soft mute; if the session was paused from the UI meanwhile,
+    /// resumes it too. Used by the AirPods gesture and the overlay mic button.
+    func unmuteMic() {
+        setMicMuted(false)
+        if !isListening && !isStarting {
+            resume()
+        }
+    }
+
+    /// Textream UI → system mute state. Skips the call when the state already
+    /// matches, which also breaks the gesture → stop() → setInputMuted loop.
+    private func syncSystemInputMute(_ muted: Bool) {
+        let app = AVAudioApplication.shared
+        guard app.isInputMuted != muted else { return }
+        do {
+            try app.setInputMuted(muted)
+        } catch {
+            NSLog("Textream: failed to set input mute state: \(error)")
+        }
     }
 
     private func cleanupRecognitionTask() {
@@ -741,6 +856,12 @@ class SpeechRecognizer {
     }
 
     private func appendBufferToRequest(_ buffer: AVAudioPCMBuffer) {
+        // Soft mute: keep the stream flowing (recognition task stays alive),
+        // but with silence. Done in place, so the waveform and voice activity
+        // (silence-paused scrolling) see silence too.
+        if isMicGateClosed() {
+            Self.silence(buffer)
+        }
         if currentLocalEngineIsActive {
             feedLocalEngine(buffer)
             return
@@ -1041,6 +1162,10 @@ class SpeechRecognizer {
     // MARK: - Fuzzy character-level matching
 
     private func matchCharacters(spoken fullSpoken: String) {
+        // Soft mute: late results for speech from before the mute must not
+        // move the highlight either.
+        guard !isMicMuted else { return }
+
         // Results computed before a jump can be delivered just after it —
         // don't match pre-jump speech against the text at the new offset.
         guard Date().timeIntervalSince(lastJumpAt) > 0.3 else { return }
