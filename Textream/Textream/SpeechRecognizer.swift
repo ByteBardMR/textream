@@ -395,10 +395,24 @@ class SpeechRecognizer {
     @ObservationIgnored private var micGateClosed = false
     private let micGateLock = NSLock()
     @ObservationIgnored private var systemInputMuteHandlerRegistered = false
+    /// Observing inputMuteStateChangeNotification is what opts the app into
+    /// AirPods muting on macOS — with only the handler set, every press is
+    /// rejected with "Cannot Control Mic with AirPods".
+    @ObservationIgnored private var systemInputMuteObserver: NSObjectProtocol?
+    /// True while syncSystemInputMute is inside setInputMuted: that call
+    /// invokes our own handler synchronously ("top-down mute"), which must
+    /// then just accept and not call setInputMuted again (re-entry crashes).
+    @ObservationIgnored private var isSyncingSystemInputMute = false
 
     /// Soft-mutes / unmutes the mic. Used by the AirPods gesture and by the
     /// overlay mic button while soft-muted.
     func setMicMuted(_ muted: Bool) {
+        setMicMuted(muted, syncSystem: true)
+    }
+
+    /// syncSystem is false on the gesture path: returning true from the
+    /// handler already makes the system record the requested state.
+    private func setMicMuted(_ muted: Bool, syncSystem: Bool) {
         guard isMicMuted != muted else { return }
         setMicGate(closed: muted)
         if muted {
@@ -410,7 +424,7 @@ class SpeechRecognizer {
             recentMatchPositions = []
         }
         // While paused the system state is "muted" anyway (see stop()).
-        if isListening || isStarting {
+        if syncSystem && (isListening || isStarting) {
             syncSystemInputMute(muted)
         }
     }
@@ -445,13 +459,21 @@ class SpeechRecognizer {
         guard !systemInputMuteHandlerRegistered else { return }
         do {
             // @Sendable: the system may call this off the main thread, so the
-            // closure must not inherit MainActor isolation; hop to main instead.
+            // closure must not inherit MainActor isolation; run on main
+            // synchronously (setInputMuted calls it on main itself).
             try AVAudioApplication.shared.setInputMuteStateChangeHandler { @Sendable [weak self] shouldMute in
-                Task { @MainActor [weak self] in
-                    self?.handleSystemInputMuteChange(shouldMute)
+                let work: () -> Bool = {
+                    MainActor.assumeIsolated {
+                        self?.handleSystemInputMuteChange(shouldMute) ?? false
+                    }
                 }
-                return true
+                return Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
             }
+            systemInputMuteObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioApplication.inputMuteStateChangeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in }
             systemInputMuteHandlerRegistered = true
         } catch {
             NSLog("Textream: failed to register input mute handler: \(error)")
@@ -459,14 +481,23 @@ class SpeechRecognizer {
     }
 
     /// Gesture → soft mute. Unmute also resumes a session paused from the UI.
-    private func handleSystemInputMuteChange(_ shouldMute: Bool) {
+    /// Must not call setInputMuted (directly or via resume()) while running.
+    private func handleSystemInputMuteChange(_ shouldMute: Bool) -> Bool {
+        if isSyncingSystemInputMute { return true }
         if shouldMute {
-            if isListening || isStarting {
-                setMicMuted(true)
-            }
+            setMicMuted(true, syncSystem: false)
         } else {
-            unmuteMic()
+            setMicMuted(false, syncSystem: false)
+            if !isListening && !isStarting {
+                // Deferred: by then the system state is already "unmuted",
+                // so resume()'s sync is a no-op.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isListening, !self.isStarting else { return }
+                    self.resume()
+                }
+            }
         }
+        return true
     }
 
     /// Lifts the soft mute; if the session was paused from the UI meanwhile,
@@ -483,6 +514,8 @@ class SpeechRecognizer {
     private func syncSystemInputMute(_ muted: Bool) {
         let app = AVAudioApplication.shared
         guard app.isInputMuted != muted else { return }
+        isSyncingSystemInputMute = true
+        defer { isSyncingSystemInputMute = false }
         do {
             try app.setInputMuted(muted)
         } catch {
