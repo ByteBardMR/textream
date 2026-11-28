@@ -419,9 +419,14 @@ class SpeechRecognizer {
             voiceActivityDetector.reset()
             audioLevels = Array(repeating: 0, count: audioLevels.count)
         } else {
-            // Re-anchor so the first words after unmute are matched cleanly.
+            // Re-anchor exactly like a nearby jumpTo(): matching restarts at the
+            // current position AND ignores the transcript so far — otherwise the
+            // whole transcript of this task (speech from before the mute) is
+            // re-aligned from the current position and the highlight leaps ahead.
             matchStartOffset = recognizedCharCount
             recentMatchPositions = []
+            spokenAnchorPrefix = lastSpokenText
+            lastJumpAt = Date()
         }
         // While paused the system state is "muted" anyway (see stop()).
         if syncSystem && (isListening || isStarting) {
